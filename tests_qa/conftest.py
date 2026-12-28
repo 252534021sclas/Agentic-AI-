@@ -17,6 +17,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 def live_server_url():
     """Start a threaded Flask server backed by an isolated temporary SQLite backup."""
     os.environ["HSAS_DISABLE_EMAIL"] = "1"
+    os.environ["HSAS_SCAN_SECONDS"] = "3600"
     os.environ.pop("GEMINI_API_KEY", None)
 
     from database import db_setup

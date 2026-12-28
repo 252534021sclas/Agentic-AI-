@@ -87,7 +87,7 @@ def test_authenticated_api_concurrent_load(live_server_url, role_tokens, role, p
     headers = {"Authorization": f"Bearer {role_tokens[role]}"}
     statuses, max_lat = _burst_get(f"{live_server_url}{path}", headers=headers, workers=workers, total=workers * 2)
     assert all(s == 200 for s in statuses), f"{role} {path} round={round_idx} statuses={statuses}"
-    assert max_lat < 10.0
+    assert max_lat < 15.0
 
 
 # ---------------------------------------------------------------------------

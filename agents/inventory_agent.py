@@ -1,4 +1,4 @@
-﻿from datetime import datetime, timedelta
+from datetime import datetime, timedelta
 import re
 
 from database.db_setup import get_db_connection
@@ -110,7 +110,12 @@ def _ensure_location(conn, name='Central Store', typ='central_store'):
     row = conn.execute('SELECT * FROM inventory_locations WHERE lower(location_name)=?', (name.lower(),)).fetchone()
     if row:
         return row
-    code = 'LOC-' + ''.join([c for c in name.upper() if c.isalnum()])[:6]
+    base_code = 'LOC-' + (''.join([c for c in name.upper() if c.isalnum()])[:6] or 'STORE')
+    code = base_code
+    suffix = 1
+    while conn.execute('SELECT 1 FROM inventory_locations WHERE location_code=?', (code,)).fetchone():
+        code = f'{base_code}-{suffix}'
+        suffix += 1
     conn.execute('INSERT INTO inventory_locations(location_code,location_name,location_type) VALUES(?,?,?)', (code, name, typ))
     return conn.execute('SELECT * FROM inventory_locations WHERE lower(location_name)=?', (name.lower(),)).fetchone()
 
@@ -131,14 +136,15 @@ def _maybe_reorder(conn, item_id, source='auto', requested_by_user_id=None):
         (item_id, item['supplier_id'], item['quantity'], qty, item['min_stock_level'], source, requested_by_user_id, 'Threshold breach', _now()),
     )
     admins = conn.execute("SELECT id FROM users WHERE role='Administrator' AND is_active=1").fetchall()
+    now_iso = _now()
     for a in admins:
         try:
-            create_notification_record(
-                category='inventory',
-                title='Low stock reorder request',
-                message=f"Reorder request created for {item['item_name']}. Current stock: {item['quantity']}.",
-                user_id=a['id'],
-                audience_role='Administrator',
+            conn.execute(
+                '''
+                INSERT INTO notifications(user_id, audience_role, category, title, message, created_at)
+                VALUES (?, 'Administrator', 'inventory', 'Low stock reorder request', ?, ?)
+                ''',
+                (a['id'], f"Reorder request created for {item['item_name']}. Current stock: {item['quantity']}.", now_iso),
             )
         except Exception:
             pass
@@ -242,27 +248,30 @@ def add_inventory_item(item_name, category, stock_level, unit, supplier, expiry_
 
 def update_stock_level(item_id, new_stock_level, actor_user_id=None, actor_role='Administrator', note='Manual stock update'):
     conn = get_db_connection()
-    item = conn.execute('SELECT * FROM inventory_items WHERE id=?', (item_id,)).fetchone()
-    if not item:
+    try:
+        item = conn.execute('SELECT * FROM inventory_items WHERE id=?', (item_id,)).fetchone()
+        if not item:
+            return {'success': False, 'message': 'Item not found'}
+        qty = int(new_stock_level)
+        if qty < 0:
+            return {'success': False, 'message': 'Stock level cannot be negative'}
+        old_qty = int(item['quantity'])
+        conn.execute('UPDATE inventory_items SET quantity=?, availability_status=?, last_updated=? WHERE id=?', (qty, _status(qty, int(item['min_stock_level'])), _today(), item_id))
+        loc = _ensure_location(conn, item['storage_location'] or 'Central Store', 'store')
+        loc_row = conn.execute('SELECT * FROM inventory_location_stock WHERE inventory_item_id=? AND location_id=?', (item_id, loc['id'])).fetchone()
+        if loc_row:
+            conn.execute('UPDATE inventory_location_stock SET quantity=?, updated_at=? WHERE id=?', (qty, _now(), loc_row['id']))
+        else:
+            conn.execute('INSERT INTO inventory_location_stock(inventory_item_id,location_id,quantity,updated_at) VALUES(?,?,?,?)', (item_id, loc['id'], qty, _now()))
+        rid = _maybe_reorder(conn, item_id, source='manual-adjust')
+        _log(conn, item_id, 'STOCK_UPDATED', old_qty, qty, actor_user_id, actor_role, note)
+        conn.commit()
+        return {'success': True, 'message': 'Stock updated', 'reorder_request_id': rid}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
         conn.close()
-        return {'success': False, 'message': 'Item not found'}
-    qty = int(new_stock_level)
-    if qty < 0:
-        conn.close()
-        return {'success': False, 'message': 'Stock level cannot be negative'}
-    old_qty = int(item['quantity'])
-    conn.execute('UPDATE inventory_items SET quantity=?, availability_status=?, last_updated=? WHERE id=?', (qty, _status(qty, int(item['min_stock_level'])), _today(), item_id))
-    loc = _ensure_location(conn, item['storage_location'] or 'Central Store', 'store')
-    loc_row = conn.execute('SELECT * FROM inventory_location_stock WHERE inventory_item_id=? AND location_id=?', (item_id, loc['id'])).fetchone()
-    if loc_row:
-        conn.execute('UPDATE inventory_location_stock SET quantity=?, updated_at=? WHERE id=?', (qty, _now(), loc_row['id']))
-    else:
-        conn.execute('INSERT INTO inventory_location_stock(inventory_item_id,location_id,quantity,updated_at) VALUES(?,?,?,?)', (item_id, loc['id'], qty, _now()))
-    rid = _maybe_reorder(conn, item_id, source='manual-adjust')
-    _log(conn, item_id, 'STOCK_UPDATED', old_qty, qty, actor_user_id, actor_role, note)
-    conn.commit()
-    conn.close()
-    return {'success': True, 'message': 'Stock updated', 'reorder_request_id': rid}
 
 
 def get_supplier_summary():

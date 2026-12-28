@@ -23,8 +23,7 @@ ROLE_DASHBOARDS = {
 }
 
 
-@pytest.fixture(scope="module")
-def driver(live_server_url):
+def _launch_chrome():
     opts = Options()
     opts.add_argument("--headless=new")
     opts.add_argument("--no-sandbox")
@@ -37,10 +36,38 @@ def driver(live_server_url):
     drv = webdriver.Chrome(options=opts)
     drv.set_page_load_timeout(60)
     drv._hsas_role = None
+    return drv
+
+
+@pytest.fixture(scope="module")
+def _driver_pool(live_server_url):
+    state = {"drv": _launch_chrome(), "count": 0}
     try:
-        yield drv
+        yield state
     finally:
-        drv.quit()
+        try:
+            state["drv"].quit()
+        except Exception:
+            pass
+
+
+@pytest.fixture
+def driver(_driver_pool):
+    state = _driver_pool
+    state["count"] += 1
+    need_restart = state["count"] % 75 == 0
+    if not need_restart:
+        try:
+            _ = state["drv"].current_url
+        except Exception:
+            need_restart = True
+    if need_restart:
+        try:
+            state["drv"].quit()
+        except Exception:
+            pass
+        state["drv"] = _launch_chrome()
+    return state["drv"]
 
 
 def _ensure_role(drv, base_url, role):
@@ -62,6 +89,17 @@ def _ensure_role(drv, base_url, role):
     drv._hsas_role = role
 
 
+def _wait_ready(drv, wait_css=False):
+    WebDriverWait(drv, 20).until(lambda d: d.execute_script("return document.readyState") == "complete")
+    if wait_css:
+        WebDriverWait(drv, 15).until(
+            lambda d: d.execute_script(
+                "const f=document.querySelector('.flex'); return !f || getComputedStyle(f).display==='flex';"
+            )
+        )
+        time.sleep(0.15)
+
+
 def _ensure_anonymous(drv, base_url):
     if getattr(drv, "_hsas_role", None) is not None:
         drv.get(f"{base_url}/logout")
@@ -81,7 +119,7 @@ def test_public_pages_selenium(driver, live_server_url, route, width, height, ch
     _ensure_anonymous(driver, live_server_url)
     driver.set_window_size(width, height)
     driver.get(f"{live_server_url}{route}")
-    WebDriverWait(driver, 10).until(lambda d: d.execute_script("return document.readyState") == "complete")
+    _wait_ready(driver, wait_css=(check == "no_overflow"))
     if check == "load_title":
         assert len(driver.title.strip()) > 0
     elif check == "no_overflow":
@@ -110,7 +148,7 @@ def test_role_dashboards_selenium(driver, live_server_url, role, expected_path, 
     driver.set_window_size(width, height)
     if expected_path not in driver.current_url:
         driver.get(f"{live_server_url}{expected_path}")
-    WebDriverWait(driver, 10).until(lambda d: d.execute_script("return document.readyState") == "complete")
+    _wait_ready(driver, wait_css=(check == "no_overflow"))
     if check == "url_title":
         assert expected_path in driver.current_url and len(driver.title.strip()) > 0
     elif check == "no_overflow":
@@ -136,7 +174,7 @@ def test_admin_module_pages_selenium(driver, live_server_url, route, width, heig
     driver.set_window_size(width, height)
     if not driver.current_url.endswith(route):
         driver.get(f"{live_server_url}{route}")
-    WebDriverWait(driver, 10).until(lambda d: d.execute_script("return document.readyState") == "complete")
+    _wait_ready(driver, wait_css=(check == "no_overflow"))
     if check == "loaded":
         assert route in driver.current_url
     elif check == "no_overflow":
@@ -156,12 +194,12 @@ FORBIDDEN_BROWSER_ROUTES = [
     ("Patient", "/doctor-dashboard"),
     ("Patient", "/lab-dashboard"),
     ("Patient", "/inventory"),
-    ("Patient", "/diagnostics"),
+    ("Patient", "/api/admin/users"),
     ("Patient", "/patient-flow"),
     ("Doctor", "/admin-dashboard"),
     ("Doctor", "/lab-dashboard"),
     ("Doctor", "/inventory"),
-    ("Doctor", "/patient-flow"),
+    ("Doctor", "/api/admin/users"),
     ("Doctor", "/dashboard"),
     ("Lab", "/admin-dashboard"),
     ("Lab", "/doctor-dashboard"),
@@ -219,8 +257,8 @@ def test_chatbot_ui_selenium(driver, live_server_url, role, route, toggle_sel, i
     _ensure_role(driver, live_server_url, role)
     driver.set_window_size(375, 800)
     driver.get(f"{live_server_url}{route}")
-    wait = WebDriverWait(driver, 12)
-    wait.until(lambda d: d.execute_script("return document.readyState") == "complete")
+    wait = WebDriverWait(driver, 20)
+    _wait_ready(driver, wait_css=True)
     inp = driver.find_element(By.CSS_SELECTOR, input_sel)
     if not inp.is_displayed():
         wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, toggle_sel))).click()
