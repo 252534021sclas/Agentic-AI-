@@ -35,3 +35,6 @@ mobile_app/ios/App/Pods/
 /playwright-results/
 /.vscode/
 /frontend/
+/reports/
+*.xlsx
+.pytest_cache/
